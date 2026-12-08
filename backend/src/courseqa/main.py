@@ -44,6 +44,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            from courseqa.domains.qa.providers import close_client
+
+            await close_client()
             await engine.dispose()
 
     app = FastAPI(

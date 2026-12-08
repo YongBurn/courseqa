@@ -38,6 +38,26 @@ class GenerationTimeout(GenerationError):
     pass
 
 
+# —— 共享 HTTP 连接池 ——
+# 每次生成都新建 AsyncClient 会重复 TLS 握手；这里复用单个 client 降低开销，
+# 由应用 lifespan 在关闭时调用 close_client() 释放。
+_shared_client: httpx.AsyncClient | None = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _shared_client
+    if _shared_client is None:
+        _shared_client = httpx.AsyncClient()
+    return _shared_client
+
+
+async def close_client() -> None:
+    global _shared_client
+    if _shared_client is not None:
+        await _shared_client.aclose()
+        _shared_client = None
+
+
 class Provider(Protocol):
     name: str
     model: str
@@ -191,10 +211,11 @@ class OpenAICompatibleProvider:
             "response_format": {"type": "json_object"},
         }
         try:
-            async with httpx.AsyncClient(timeout=min(self.timeout, 30)) as client:
-                response = await client.post(self.endpoint, json=payload, headers=headers)
-                response.raise_for_status()
-                data = _extract_json(response.json()["choices"][0]["message"]["content"])
+            response = await _get_client().post(
+                self.endpoint, json=payload, headers=headers, timeout=min(self.timeout, 30)
+            )
+            response.raise_for_status()
+            data = _extract_json(response.json()["choices"][0]["message"]["content"])
             queries = [
                 str(item).strip()[:200]
                 for item in data.get("queries", [])
@@ -229,10 +250,11 @@ class OpenAICompatibleProvider:
             "response_format": {"type": "json_object"},
         }
         try:
-            async with httpx.AsyncClient(timeout=min(self.timeout, 45)) as client:
-                response = await client.post(self.endpoint, json=payload, headers=headers)
-                response.raise_for_status()
-                data = _extract_json(response.json()["choices"][0]["message"]["content"])
+            response = await _get_client().post(
+                self.endpoint, json=payload, headers=headers, timeout=min(self.timeout, 45)
+            )
+            response.raise_for_status()
+            data = _extract_json(response.json()["choices"][0]["message"]["content"])
             return data if isinstance(data, dict) else None
         except Exception:  # noqa: BLE001 - 原文定位失败时回退生成
             return None
@@ -250,10 +272,11 @@ class OpenAICompatibleProvider:
             "response_format": {"type": "json_object"},
         }
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(self.endpoint, json=payload, headers=headers)
-                response.raise_for_status()
-                body = response.json()
+            response = await _get_client().post(
+                self.endpoint, json=payload, headers=headers, timeout=self.timeout
+            )
+            response.raise_for_status()
+            body = response.json()
         except httpx.TimeoutException as exc:
             raise GenerationTimeout("生成服务超时") from exc
         except (httpx.HTTPError, ValueError) as exc:

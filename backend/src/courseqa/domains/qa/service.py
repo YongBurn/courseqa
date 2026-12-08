@@ -72,6 +72,14 @@ def check_question_rate(user_id: uuid.UUID, settings: Settings) -> None:
         raise err(*RATE_LIMITED)
     bucket.append(now)
     _rate_buckets[user_id] = bucket
+    if len(_rate_buckets) > 2048:
+        # 清理长时间未提问的用户，避免内存字典无界增长（单进程限流的已知边界）。
+        for stale_user in [
+            key
+            for key, stamps in _rate_buckets.items()
+            if not stamps or now - stamps[-1] >= _RATE_WINDOW
+        ]:
+            _rate_buckets.pop(stale_user, None)
 
 
 def now() -> datetime:
@@ -503,7 +511,8 @@ async def submit_question(
         answer_payload = (generated, drafts)
         break
 
-    assert answer_payload is not None
+    if answer_payload is None:  # pragma: no cover - 循环成功时必然赋值
+        raise err("INTERNAL_ERROR", "回答生成未产生结果。", 500)
     generated, drafts = answer_payload
     content = "\n\n".join(claim.text for claim in generated.claims)
     run_config = dict(base_config)
@@ -596,24 +605,29 @@ async def _visible_citations(db: AsyncSession, message_ids: list[uuid.UUID]) -> 
 
 
 async def _revoked_documents(db: AsyncSession, citations: list[Citation]) -> set[uuid.UUID]:
+    """批量判断引用指向的资料/版本是否仍为 active/ready，返回已撤销的 document_id。"""
     if not citations:
         return set()
-    revoked: set[uuid.UUID] = set()
-    for citation in citations:
-        row = (
-            await db.execute(
-                select(Document.status, DocumentVersion.status)
-                .select_from(Document)
-                .join(DocumentVersion, DocumentVersion.document_id == Document.id)
-                .where(
-                    Document.id == citation.document_id,
-                    DocumentVersion.id == citation.version_id,
-                )
-            )
-        ).first()
-        if row is None or row[0] != DocumentStatus.active or row[1] != VersionStatus.ready:
-            revoked.add(citation.document_id)
-    return revoked
+    document_ids = {item.document_id for item in citations}
+    version_ids = {item.version_id for item in citations}
+    rows = (
+        await db.execute(
+            select(Document.id, DocumentVersion.id, Document.status, DocumentVersion.status)
+            .select_from(Document)
+            .join(DocumentVersion, DocumentVersion.document_id == Document.id)
+            .where(Document.id.in_(document_ids), DocumentVersion.id.in_(version_ids))
+        )
+    ).all()
+    valid = {
+        (row[0], row[1])
+        for row in rows
+        if row[2] == DocumentStatus.active and row[3] == VersionStatus.ready
+    }
+    return {
+        item.document_id
+        for item in citations
+        if (item.document_id, item.version_id) not in valid
+    }
 
 
 def _citation_payload(citation: Citation, version_no: int | None = None) -> dict:
@@ -633,10 +647,39 @@ def _citation_payload(citation: Citation, version_no: int | None = None) -> dict
     }
 
 
+def _message_payload_sync(
+    message: QaMessage,
+    citations: list[Citation],
+    redacted: bool,
+    version_numbers: dict[uuid.UUID, int],
+) -> dict:
+    return {
+        "message_id": str(message.id),
+        "session_id": str(message.session_id),
+        "role": message.role.value,
+        "state": message.state.value if message.state else None,
+        "content": "回答所依据的资料已被撤销或权限已变化，内容不可访问。"
+        if redacted
+        else message.content,
+        "missing_information": message.missing_information,
+        "error_code": message.error_code,
+        "index_id": str(message.index_id) if message.index_id else None,
+        "elapsed_ms": message.elapsed_ms,
+        "created_at": message.created_at.isoformat(),
+        "citations": []
+        if redacted
+        else [_citation_payload(item, version_numbers.get(item.version_id)) for item in citations],
+        "redacted": redacted,
+    }
+
+
 async def message_payload(db: AsyncSession, message: QaMessage) -> dict:
     citations = (await _visible_citations(db, [message.id])).get(message.id, [])
-    revoked = await _revoked_documents(db, citations) if message.state == MessageState.answered else set()
-    redacted = bool(revoked)
+    revoked = (
+        bool(await _revoked_documents(db, citations))
+        if message.state == MessageState.answered
+        else False
+    )
     version_numbers: dict[uuid.UUID, int] = {}
     if citations:
         version_numbers = {
@@ -649,25 +692,7 @@ async def message_payload(db: AsyncSession, message: QaMessage) -> dict:
                 )
             ).all()
         }
-    return {
-        "message_id": str(message.id),
-        "session_id": str(message.session_id),
-        "role": message.role.value,
-        "state": message.state.value if message.state else None,
-        "content": "回答所依据的资料已被撤销或权限已变化，内容不可访问。" if redacted else message.content,
-        "missing_information": message.missing_information,
-        "error_code": message.error_code,
-        "index_id": str(message.index_id) if message.index_id else None,
-        "elapsed_ms": message.elapsed_ms,
-        "created_at": message.created_at.isoformat(),
-        "citations": []
-        if redacted
-        else [
-            _citation_payload(item, version_numbers.get(item.version_id))
-            for item in citations
-        ],
-        "redacted": redacted,
-    }
+    return _message_payload_sync(message, citations, revoked, version_numbers)
 
 
 async def list_messages(db: AsyncSession, session: QaSession) -> list[dict]:
@@ -680,7 +705,32 @@ async def list_messages(db: AsyncSession, session: QaSession) -> list[dict]:
             )
         ).scalars()
     )
-    return [await message_payload(db, row) for row in rows]
+    if not rows:
+        return []
+    citations_by_message = await _visible_citations(db, [row.id for row in rows])
+    all_citations = [item for items in citations_by_message.values() for item in items]
+    revoked_docs = await _revoked_documents(db, all_citations)
+    version_numbers: dict[uuid.UUID, int] = {}
+    version_ids = {item.version_id for item in all_citations}
+    if version_ids:
+        version_numbers = {
+            row[0]: row[1]
+            for row in (
+                await db.execute(
+                    select(DocumentVersion.id, DocumentVersion.version_no).where(
+                        DocumentVersion.id.in_(version_ids)
+                    )
+                )
+            ).all()
+        }
+    payloads: list[dict] = []
+    for row in rows:
+        citations = citations_by_message.get(row.id, [])
+        redacted = row.state == MessageState.answered and any(
+            item.document_id in revoked_docs for item in citations
+        )
+        payloads.append(_message_payload_sync(row, citations, redacted, version_numbers))
+    return payloads
 
 
 async def citation_payload_for_viewer(

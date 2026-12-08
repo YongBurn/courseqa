@@ -134,7 +134,7 @@ def build_provider(settings: Settings) -> EmbeddingProvider:
             settings.embedding_dim,
             path,
         )
-    return SentenceTransformerProvider(
+    return _sentence_transformer_cached(
         settings.embedding_model, settings.embedding_revision, settings.embedding_dim
     )
 
@@ -144,6 +144,13 @@ def _fastembed_cached(
     model_name: str, revision: str, dimension: int, model_path: str
 ) -> FastEmbedProvider:
     return FastEmbedProvider(model_name, revision, dimension, model_path)
+
+
+@lru_cache(maxsize=2)
+def _sentence_transformer_cached(
+    model_name: str, revision: str, dimension: int
+) -> SentenceTransformerProvider:
+    return SentenceTransformerProvider(model_name, revision, dimension)
 
 
 def embed_texts(provider: EmbeddingProvider, texts: list[str], dimension: int) -> list[list[float]]:
