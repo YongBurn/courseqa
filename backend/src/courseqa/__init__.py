@@ -1,0 +1,1 @@
+"""CourseQA application package."""

@@ -1,0 +1,62 @@
+import asyncio
+import os
+from logging.config import fileConfig
+
+from alembic import context
+from sqlalchemy import pool, text
+from sqlalchemy.ext.asyncio import async_engine_from_config
+
+from courseqa.infrastructure.orm import Base
+from courseqa.infrastructure.vector_type import detect_vector_mode
+
+config = context.config
+if config.config_file_name is not None:
+    fileConfig(config.config_file_name)
+
+from courseqa.config import get_settings
+
+url = os.getenv("COURSEQA_DATABASE_URL") or get_settings().database_url
+config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+
+target_metadata = Base.metadata
+
+
+def run_migrations_offline() -> None:
+    context.configure(
+        url=config.get_main_option("sqlalchemy.url"),
+        target_metadata=target_metadata,
+        literal_binds=True,
+        compare_type=True,
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def do_run_migrations(connection) -> None:
+    context.configure(
+        connection=connection, target_metadata=target_metadata, compare_type=True
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+async def run_migrations_online() -> None:
+    connectable = async_engine_from_config(
+        config.get_section(config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+    async with connectable.connect() as connection:
+        mode = await detect_vector_mode(connection)
+        if mode == "pgvector":
+            await connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await connection.commit()
+        await connection.run_sync(do_run_migrations)
+        await connection.commit()
+    await connectable.dispose()
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    asyncio.run(run_migrations_online())

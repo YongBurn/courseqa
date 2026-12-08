@@ -1,0 +1,101 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-courseqa}
+      POSTGRES_USER: ${POSTGRES_USER:-courseqa}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-local}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db-init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - private
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build:
+      context: ../backend
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      COURSEQA_ENVIRONMENT: ${COURSEQA_ENVIRONMENT:-development}
+      COURSEQA_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-courseqa}:${POSTGRES_PASSWORD:-change-me-local}@db:5432/${POSTGRES_DB:-courseqa}
+      COURSEQA_STORAGE_ROOT: /app/var/private
+    networks:
+      - private
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build:
+      context: ../backend
+    environment:
+      COURSEQA_ENVIRONMENT: ${COURSEQA_ENVIRONMENT:-development}
+      COURSEQA_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-courseqa}:${POSTGRES_PASSWORD:-change-me-local}@db:5432/${POSTGRES_DB:-courseqa}
+      COURSEQA_STORAGE_ROOT: /app/var/private
+      COURSEQA_COOKIE_SECURE: ${COURSEQA_COOKIE_SECURE:-false}
+      COURSEQA_ALLOWED_ORIGINS: ${COURSEQA_ALLOWED_ORIGINS:-http://localhost:8080}
+      COURSEQA_EMBEDDING_BACKEND: ${COURSEQA_EMBEDDING_BACKEND:-hash}
+      COURSEQA_GENERATION_BACKEND: ${COURSEQA_GENERATION_BACKEND:-fake}
+      COURSEQA_MODEL_ENDPOINT_MODE: ${COURSEQA_MODEL_ENDPOINT_MODE:-local}
+      COURSEQA_OCR_BACKEND: ${COURSEQA_OCR_BACKEND:-none}
+    volumes:
+      - private_files:/app/var/private
+    networks:
+      - private
+      - egress
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  worker:
+    build:
+      context: ../backend
+    command: ["python", "-m", "courseqa.worker.main"]
+    environment:
+      COURSEQA_ENVIRONMENT: ${COURSEQA_ENVIRONMENT:-development}
+      COURSEQA_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-courseqa}:${POSTGRES_PASSWORD:-change-me-local}@db:5432/${POSTGRES_DB:-courseqa}
+      COURSEQA_STORAGE_ROOT: /app/var/private
+      COURSEQA_EMBEDDING_BACKEND: ${COURSEQA_EMBEDDING_BACKEND:-hash}
+      COURSEQA_OCR_BACKEND: ${COURSEQA_OCR_BACKEND:-none}
+    volumes:
+      - private_files:/app/var/private
+    networks:
+      - private
+      - egress
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    build:
+      context: ../frontend
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
+    networks:
+      - private
+    depends_on:
+      api:
+        condition: service_healthy
+
+networks:
+  private:
+    internal: true
+  egress:
+
+volumes:
+  postgres_data:
+  private_files:
